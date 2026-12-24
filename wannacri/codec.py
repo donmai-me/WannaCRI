@@ -25,8 +25,8 @@ class Sofdec2Codec(Enum):
         if codec_name == "h264":
             # TODO: Check if we need to have extra checks on h264 bitstreams
             return Sofdec2Codec.H264
-        if codec_name == "mpeg2video":
-            # TODO: Check if we need to have extra checks on MPEG2 bitstreams
+        if codec_name in ("mpeg1video", "mpeg2video"):
+            # TODO: Check if we need to have extra checks on MPEG1/MPEG2 bitstreams
             return Sofdec2Codec.PRIME
 
         raise ValueError(f"Unknown codec {codec_name}")

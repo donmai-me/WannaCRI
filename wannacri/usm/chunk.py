@@ -141,6 +141,7 @@ class UsmChunk:
             padding=padding_size,
             channel_number=channel_number,
             payload_offset=payload_begin,
+            encoding=encoding,
         )
 
     def pack(self) -> bytes:

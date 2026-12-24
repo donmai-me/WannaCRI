@@ -37,6 +37,8 @@ def is_payload_list_pages(payload: bytes) -> bool:
 
 
 def chunk_size_and_padding(header: bytes) -> Tuple[int, int]:
+    if len(header) < 12:
+        raise ValueError(f"Chunk header too short: expected >= 12 bytes, got {len(header)}")
     header = bytearray(header)
 
     size = int.from_bytes(header[4:8], "big")
@@ -152,6 +154,8 @@ def _crypt_audio_packet(packet: bytes, key: bytes) -> bytes:
     """Encrypt/decrypt a plaintext/encrypted audios stream payload. Skips encryption/decryption
     if packet is less than or equal to 0x140 bytes.
     """
+    if len(key) < 0x20:
+        raise ValueError(f"Audio key should be 0x20 bytes long. Given {len(key)}")
     data = bytearray(packet)
     if len(data) > 0x140:
         for i in range(0x140, len(data)):

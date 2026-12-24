@@ -85,6 +85,9 @@ def create_audio_crid_page(
 
 
 class AUDIO_CODEC(Enum):
+    PCM = 1
+    ADX = 2
+    AHX = 3
     HCA = 4
 
 
@@ -94,13 +97,13 @@ def create_audio_header_page(
     num_channels: int,
     metadata_count: int,
     metadata_size: int,
-    ixsize: int,
+    ixsize: int = 0x6CD4,
     ambisonics: int = 0,  # I have no idea, disabled?
 ) -> UsmPage:
     header = UsmPage("AUDIO_HDRINFO")
     header.update("audio_codec", ElementType.I8, audio_codec.value)
     header.update("sampling_rate", ElementType.I32, sampling_rate)
-    header.update("num_channels", ElementType.I32, num_channels)
+    header.update("num_channels", ElementType.I8, num_channels)
     header.update("metadata_count", ElementType.I32, metadata_count)
     header.update("metadata_size", ElementType.I32, metadata_size)
     header.update("ixsize", ElementType.I32, ixsize)

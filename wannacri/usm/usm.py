@@ -5,6 +5,7 @@ import math
 import os
 import logging
 import pathlib
+import struct
 import threading
 from collections import defaultdict
 from dataclasses import dataclass
@@ -36,6 +37,27 @@ class UsmChannel:
     metadata: Optional[List[UsmPage]] = None
 
 
+@dataclass
+class UsmSubtitle:
+    """Parsed entry from an @SBT STREAM chunk."""
+
+    channel_id: int
+    time_unit: int
+    start_time: int
+    duration: int
+    text: str
+
+
+@dataclass
+class UsmCuePoint:
+    """Parsed entry from a @CUE METADATA (CUEPOINT_INFO) table."""
+
+    name: str
+    time: int
+    cue_type: int
+    parameter: bytes
+
+
 class Usm:
     def __init__(
         self,
@@ -45,6 +67,9 @@ class Usm:
         key: Optional[int] = None,
         usm_crid: Optional[UsmPage] = None,
         version: Optional[int] = None,
+        subtitles: Optional[List[UsmSubtitle]] = None,
+        cue_points: Optional[List[UsmCuePoint]] = None,
+        file_handle: Optional[IO] = None,
     ) -> None:
         if len(videos) == 0:
             raise ValueError("No video given.")
@@ -59,6 +84,8 @@ class Usm:
             self.alphas = []
         else:
             self.alphas = alphas
+            for alp in self.alphas:
+                alp.is_alpha = True
             self.alphas.sort()
 
         self.version = version
@@ -67,6 +94,10 @@ class Usm:
 
         self._usm_crid = usm_crid
         self._max_packet_size = 1
+        self._minbuf = 0
+        self._file = file_handle
+        self.subtitles: List[UsmSubtitle] = subtitles if subtitles is not None else []
+        self.cue_points: List[UsmCuePoint] = cue_points if cue_points is not None else []
 
         logging.info(
             "Initialising USM",
@@ -84,6 +115,9 @@ class Usm:
         for vid in self.videos:
             self.max_frame = max(self.max_frame, len(vid))
 
+        for alp in self.alphas:
+            self.max_frame = max(self.max_frame, len(alp))
+
         for aud in self.audios:
             self.max_frame = max(self.max_frame, len(aud))
 
@@ -92,6 +126,12 @@ class Usm:
             self.audio_key: Optional[bytes] = None
         else:
             self.video_key, self.audio_key = generate_keys(key)
+
+    def close(self) -> None:
+        """Close the underlying file handle if this Usm was opened from disk."""
+        if self._file is not None:
+            self._file.close()
+            self._file = None
 
     @property
     def filename(self) -> str:
@@ -123,14 +163,19 @@ class Usm:
         crid.update("chno", ElementType.I16, -1)
         crid.update("minchk", ElementType.I16, 1)
 
-        # TODO: Find formula for minbuf
-        minbuf = round(self._max_packet_size * 1.98746)
-        minbuf += 0x10 - (minbuf % 0x10) if minbuf % 0x10 != 0 else 0
+        if self._minbuf > 0:
+            minbuf = self._minbuf
+        else:
+            minbuf = round(self._max_packet_size * 1.98746)
+            minbuf += 0x10 - (minbuf % 0x10) if minbuf % 0x10 != 0 else 0
         crid.update("minbuf", ElementType.I32, minbuf)
 
         bitrate = 0
         for video in self.videos:
             bitrate += int(video.crid_page["avbps"].val)
+
+        for alpha in self.alphas:
+            bitrate += int(alpha.crid_page["avbps"].val)
 
         for audio in self.audios:
             bitrate += int(audio.crid_page["avbps"].val)
@@ -167,7 +212,7 @@ class Usm:
         if not is_usm(signature):
             raise ValueError(f"Invalid file signature: {bytes_to_hex(signature)}")
 
-        crids, video_channels, audio_channels, alpha_channels = _process_chunks(
+        crids, video_channels, audio_channels, alpha_channels, subtitles, cue_points = _process_chunks_full(
             usmfile, filesize, encoding
         )
 
@@ -301,6 +346,9 @@ class Usm:
             alphas=alphas,
             key=key,
             usm_crid=usm_crid[0],
+            subtitles=subtitles,
+            cue_points=cue_points,
+            file_handle=usmfile,
         )
 
     @staticmethod
@@ -351,10 +399,25 @@ class Usm:
                 os.mkdir(sub_output)
 
             for item in usm_array:
-                filename = os.path.join(sub_output, item.filename)
+                item_key = key
+                item_mode = mode
+                if name == "audios" and _is_hca_audio(item):
+                    item_key = None
+                    item_mode = OpMode.NONE
+                strip_prime_prefix = (
+                    name in ("videos", "alphas")
+                    and (mc := item.header_page.get("mpeg_codec")) is not None
+                    and mc.val == 1
+                )
+                zero_prefix = bytes(0x40)
+                out_name = _demux_filename(item, is_audio=(name == "audios"))
+                filename = os.path.join(sub_output, out_name)
                 with open(filename, "wb") as f:
-                    for packet in item.stream(mode, key):
-                        f.write(packet if type(packet) is not tuple else packet[0])
+                    for packet in item.stream(item_mode, item_key):
+                        data = packet if type(packet) is not tuple else packet[0]
+                        if strip_prime_prefix and len(data) >= 0x40 and data[:0x40] == zero_prefix:
+                            data = data[0x40:]
+                        f.write(data)
 
                 output_array.append(filename)
 
@@ -375,7 +438,7 @@ class Usm:
             # Save USM-level CRID page
             usm_pages_dir = os.path.join(pages_output, "usm")
             os.makedirs(usm_pages_dir, exist_ok=True)
-            usm_crid_dict = self._page_to_dict(self.usm_crid)
+            usm_crid_dict = self._page_to_dict(self._usm_crid)
             with open(os.path.join(usm_pages_dir, "crid.json"), "w", encoding="utf-8") as f:
                 json.dump(usm_crid_dict, f, indent=2, ensure_ascii=False)
 
@@ -457,6 +520,33 @@ class Usm:
                             with open(metadata_filename, "w", encoding="utf-8") as f:
                                 json.dump(metadata_dict, f, indent=2, ensure_ascii=False)
 
+            if self.subtitles:
+                subs_out = [
+                    {
+                        "channel_id": s.channel_id,
+                        "time_unit": s.time_unit,
+                        "start_time": s.start_time,
+                        "duration": s.duration,
+                        "text": s.text,
+                    }
+                    for s in self.subtitles
+                ]
+                with open(os.path.join(pages_output, "subtitles.json"), "w", encoding="utf-8") as f:
+                    json.dump(subs_out, f, indent=2, ensure_ascii=False)
+
+            if self.cue_points:
+                cues_out = [
+                    {
+                        "name": c.name,
+                        "time": c.time,
+                        "cue_type": c.cue_type,
+                        "parameter": c.parameter.hex(),
+                    }
+                    for c in self.cue_points
+                ]
+                with open(os.path.join(pages_output, "cue_points.json"), "w", encoding="utf-8") as f:
+                    json.dump(cues_out, f, indent=2, ensure_ascii=False)
+
         return videos, audios
 
     def _generate_prestream_chunks(
@@ -468,20 +558,58 @@ class Usm:
         header_metadata_chunks = []
         header_metadata_size = 0
         for chunk, position in _generate_header_metadata_chunks(
-            self.videos, self.audios, keyframe_index_and_offsets, encoding
+            self.videos, self.audios, keyframe_index_and_offsets, encoding, self.alphas
         ):
             header_metadata_chunks.append(chunk)
             header_metadata_size = position
 
+        if self.subtitles:
+            sbt_crid, sbt_hdr, sbt_chunks = _subtitle_header_and_crid(self.subtitles, encoding, self.version)
+            # Prepend @SBT HEADER and HEADER END sizes into header_metadata_size
+            def pad_to_0x40(size: int) -> int:
+                rem = size % 0x40
+                return 0x40 - rem if rem != 0 else 0
+            sbt_hdr_chunk = UsmChunk(
+                chunk_type=ChunkType.SUBTITLE,
+                payload_type=PayloadType.HEADER,
+                payload=[sbt_hdr],
+                padding=pad_to_0x40,
+                channel_number=0,
+                encoding=encoding,
+            )
+            sbt_hdr_end = UsmChunk(
+                chunk_type=ChunkType.SUBTITLE,
+                payload_type=PayloadType.SECTION_END,
+                payload=b"#HEADER END     ===============\x00",
+                padding=0,
+                channel_number=0,
+                encoding=encoding,
+            )
+            sbt_pre_size = len(sbt_hdr_chunk) + len(sbt_hdr_end)
+            header_metadata_size += sbt_pre_size
+            sbt_stream_total = sum(len(c) for c in sbt_chunks)
+        else:
+            sbt_crid = None
+            sbt_hdr_chunk = None
+            sbt_hdr_end = None
+            sbt_pre_size = 0
+            sbt_stream_total = 0
+
         usm_crid_page = self.usm_crid_page(
-            0x800 + header_metadata_size + stream_filesize
+            header_metadata_size + stream_filesize
         )
         pages = [usm_crid_page]
         for video in self.videos:
             pages.append(video.crid_page)
 
+        for alpha in self.alphas:
+            pages.append(alpha.crid_page)
+
         for audio in self.audios:
             pages.append(audio.crid_page)
+
+        if sbt_crid is not None:
+            pages.append(sbt_crid)
 
         yield UsmChunk(
             chunk_type=ChunkType.INFO,
@@ -491,12 +619,37 @@ class Usm:
             encoding=encoding,
         )
 
+        # Shift VIDEO_SEEKINFO ofs_byte if @SBT header chunks were inserted before stream
+        if sbt_pre_size > 0:
+            for chunk in header_metadata_chunks:
+                if chunk.payload_type == PayloadType.METADATA and isinstance(chunk.payload, list):
+                    for page in chunk.payload:
+                        if page.name == "VIDEO_SEEKINFO":
+                            page.update("ofs_byte", ElementType.I64, page["ofs_byte"].val + sbt_pre_size)
+
+        # Insert @SBT HEADER right after other HEADER chunks and HEADER END right after other HEADER END chunks
+        inserted_hdr = False
+        inserted_end = False
         for chunk in header_metadata_chunks:
+            if sbt_hdr_chunk is not None and not inserted_hdr and chunk.payload_type == PayloadType.SECTION_END:
+                yield sbt_hdr_chunk
+                inserted_hdr = True
+            if sbt_hdr_end is not None and not inserted_end and chunk.payload_type == PayloadType.METADATA:
+                yield sbt_hdr_end
+                inserted_end = True
             yield chunk
+        if sbt_hdr_chunk is not None and not inserted_hdr:
+            yield sbt_hdr_chunk
+        if sbt_hdr_end is not None and not inserted_end:
+            yield sbt_hdr_end
 
     def chunks(
         self, mode: OpMode = OpMode.NONE, encoding: str = "UTF-8"
     ) -> Generator[UsmChunk, None, None]:
+        sbt_chunks = []
+        if self.subtitles:
+            _, _, sbt_chunks = _subtitle_header_and_crid(self.subtitles, encoding, self.version)
+
         # Collect statistics in first pass without buffering
         stats = collect_mux_stats(
             self.max_frame,
@@ -505,8 +658,11 @@ class Usm:
             mode,
             self.video_key,
             self.audio_key,
+            self.alphas,
+            sbt_chunks,
         )
         self._max_packet_size = stats.max_chunk
+        self._minbuf = stats.minbuf
 
         # Generate prestream chunks (header, metadata, etc.)
         for chunk in self._generate_prestream_chunks(
@@ -524,12 +680,18 @@ class Usm:
             mode,
             self.video_key,
             self.audio_key,
+            self.alphas,
+            sbt_chunks,
         ):
             yield chunk
 
     def stream(
         self, mode: OpMode = OpMode.NONE, encoding: str = "UTF-8"
     ) -> Generator[bytes, None, None]:
+        sbt_chunks = []
+        if self.subtitles:
+            _, _, sbt_chunks = _subtitle_header_and_crid(self.subtitles, encoding, self.version)
+
         # Collect statistics in first pass without buffering
         stats = collect_mux_stats(
             self.max_frame,
@@ -538,8 +700,11 @@ class Usm:
             mode,
             self.video_key,
             self.audio_key,
+            self.alphas,
+            sbt_chunks,
         )
         self._max_packet_size = stats.max_chunk
+        self._minbuf = stats.minbuf
 
         # Generate prestream chunks (header, metadata, etc.) and yield their bytes
         for chunk in self._generate_prestream_chunks(
@@ -557,8 +722,97 @@ class Usm:
             mode,
             self.video_key,
             self.audio_key,
+            self.alphas,
+            sbt_chunks,
         ):
             yield chunk.pack()
+
+
+def pack_subtitle_chunk(sub: UsmSubtitle, encoding: str = "UTF-8") -> UsmChunk:
+    """Pack a UsmSubtitle into an @SBT STREAM UsmChunk."""
+    raw_text = sub.text.encode(encoding) + b"\x00\x00"
+    payload = struct.pack(
+        "<IIIII", sub.channel_id, sub.time_unit, sub.start_time, sub.duration, len(raw_text)
+    ) + raw_text
+    pad = (0x20 - ((0x20 + len(payload)) % 0x20)) % 0x20
+    return UsmChunk(
+        chunk_type=ChunkType.SUBTITLE,
+        payload_type=PayloadType.STREAM,
+        payload=payload,
+        frame_rate=sub.time_unit,
+        frame_time=sub.start_time,
+        padding=pad,
+        channel_number=0,
+        encoding=encoding,
+    )
+
+
+def _subtitle_header_and_crid(
+    subtitles: List[UsmSubtitle], encoding: str = "UTF-8", version: Optional[int] = None
+) -> Tuple[UsmPage, UsmPage, List[UsmChunk]]:
+    """Build CRIUSF_DIR_STREAM, SUBTITLE_HDRINFO, and @SBT STREAM chunks."""
+    sbt_chunks = [pack_subtitle_chunk(s, encoding) for s in sorted(subtitles, key=lambda x: (x.start_time, x.channel_id))]
+    max_text_bytes = max(len(s.text.encode(encoding)) + 2 for s in subtitles)
+    total_payload_bytes = sum(len(c.payload) for c in sbt_chunks)
+    num_channels = len({s.channel_id for s in subtitles})
+    time_unit = subtitles[0].time_unit if subtitles else 1000
+    total_time = max(s.start_time + s.duration for s in subtitles)
+
+    crid = UsmPage("CRIUSF_DIR_STREAM")
+    if version is not None:
+        crid.update("fmtver", ElementType.I32, version)
+    crid.update("filename", ElementType.STRING, "subtitles.txt")
+    crid.update("filesize", ElementType.I32, total_payload_bytes)
+    crid.update("datasize", ElementType.I32, 0)
+    crid.update("stmid", ElementType.I32, 0x40534254)  # @SBT
+    crid.update("chno", ElementType.I16, 0)
+    crid.update("minchk", ElementType.I16, 1)
+    crid.update("minbuf", ElementType.I32, max_text_bytes >> 1)
+    crid.update("avbps", ElementType.I32, 0)
+
+    hdr = UsmPage("SUBTITLE_HDRINFO")
+    hdr.update("time_unit", ElementType.I32, time_unit)
+    hdr.update("total_time", ElementType.I32, total_time)
+    hdr.update("num_channels", ElementType.I8, num_channels)
+    hdr.update("content_xsize", ElementType.I32, max_text_bytes)
+    hdr.update("ixsize", ElementType.I32, 0)
+
+    sbt_chunks.append(
+        UsmChunk(
+            chunk_type=ChunkType.SUBTITLE,
+            payload_type=PayloadType.SECTION_END,
+            payload=b"#CONTENTS END   ===============\x00",
+            frame_rate=30,
+            padding=0,
+            channel_number=0,
+            encoding=encoding,
+        )
+    )
+    return crid, hdr, sbt_chunks
+
+
+def _demux_filename(item: Union[UsmVideo, UsmAudio], is_audio: bool) -> str:
+    """Return output filename with extension matching the actual stream codec."""
+    base = item.filename
+    stem, _ = os.path.splitext(base)
+    if is_audio:
+        codec_el = item.header_page.get("audio_codec")
+        codec = codec_el.val if codec_el is not None else 2  # legacy USMs use ADX
+        ext_map = {1: ".wav", 2: ".adx", 3: ".ahx", 4: ".hca"}
+        ext = ext_map.get(codec)
+    else:
+        codec_el = item.header_page.get("mpeg_codec")
+        codec = codec_el.val if codec_el is not None else None
+        ext_map = {1: ".m1v", 2: ".m2v", 5: ".264", 9: ".ivf"}
+        ext = ext_map.get(codec)
+    return f"{stem}{ext}" if ext else base
+
+
+def _is_hca_audio(audio: UsmAudio) -> bool:
+    """Returns True if the audio track uses the HCA codec (audio_codec == 4).
+    HCA packets are encrypted separately and must not use the USM audio key."""
+    codec = audio.header_page.get("audio_codec")
+    return codec is not None and codec.val == 4
 
 
 def _chunk_helper(default_dict_ch: Dict[int, UsmChannel], chunk: UsmChunk, offset: int):
@@ -586,18 +840,19 @@ def _chunk_helper(default_dict_ch: Dict[int, UsmChannel], chunk: UsmChunk, offse
         raise ValueError(f"Unknown payload type: {chunk.payload_type}")
 
 
-def _process_chunks(
+def _process_chunks_full(
     usmfile: IO,
     filesize: int,
     encoding: str,
 ) -> Tuple[
-    List[UsmPage], Dict[int, UsmChannel], Dict[int, UsmChannel], Dict[int, UsmChannel]
+    List[UsmPage],
+    Dict[int, UsmChannel],
+    Dict[int, UsmChannel],
+    Dict[int, UsmChannel],
+    List[UsmSubtitle],
+    List[UsmCuePoint],
 ]:
-    """Helper function that reads all the chunks in a USM file and returns a tuple of
-    1. A list of USM pages about the contents of the USM file.
-    2. A dictionary of USM video channels.
-    3. A dictionary of USM audio channels.
-    4. A dictionary of USM alpha video channels."""
+    """Reads all chunks in a USM file including @SBT subtitles and @CUE metadata."""
     crids: List[UsmPage] = []
     video_ch: Dict[int, UsmChannel] = defaultdict(
         lambda: UsmChannel(stream=[], header=UsmPage(""))
@@ -608,6 +863,8 @@ def _process_chunks(
     alpha_ch: Dict[int, UsmChannel] = defaultdict(
         lambda: UsmChannel(stream=[], header=UsmPage(""))
     )
+    subtitles: List[UsmSubtitle] = []
+    cue_points: List[UsmCuePoint] = []
 
     usmfile.seek(0, 0)
     while filesize > usmfile.tell():
@@ -652,6 +909,65 @@ def _process_chunks(
         elif chunk.chunk_type is ChunkType.AUDIO:
             _chunk_helper(audio_ch, chunk, offset)
 
+        # Subtitle chunk (@SBT)
+        elif chunk.chunk_type is ChunkType.SUBTITLE and chunk.payload_type == PayloadType.STREAM:
+            payload = chunk.payload
+            if isinstance(payload, (bytes, bytearray)) and len(payload) >= 20:
+                ch_id, time_unit, start_time, duration, text_len = struct.unpack_from("<IIIII", payload, 0)
+                raw_text = bytes(payload[20 : 20 + text_len]).rstrip(b"\x00")
+                text = raw_text.decode(encoding, errors="replace")
+                subtitles.append(
+                    UsmSubtitle(
+                        channel_id=ch_id,
+                        time_unit=time_unit,
+                        start_time=start_time,
+                        duration=duration,
+                        text=text,
+                    )
+                )
+
+        # Cue point chunk (@CUE)
+        elif chunk.chunk_type is ChunkType.CUE and chunk.payload_type == PayloadType.METADATA:
+            if isinstance(chunk.payload, list):
+                for page in chunk.payload:
+                    raw_name = page.get("name")
+                    name = (
+                        bytes(raw_name.val).rstrip(b"\x00").decode(encoding, errors="replace")
+                        if raw_name is not None and isinstance(raw_name.val, (bytes, bytearray))
+                        else ""
+                    )
+                    time_el = page.get("time")
+                    cue_type_el = page.get("cue_type")
+                    param_el = page.get("parameter")
+                    cue_points.append(
+                        UsmCuePoint(
+                            name=name,
+                            time=time_el.val if time_el is not None else 0,
+                            cue_type=cue_type_el.val if cue_type_el is not None else 0,
+                            parameter=bytes(param_el.val)
+                            if param_el is not None and isinstance(param_el.val, (bytes, bytearray))
+                            else b"",
+                        )
+                    )
+
+    return crids, video_ch, audio_ch, alpha_ch, subtitles, cue_points
+
+
+def _process_chunks(
+    usmfile: IO,
+    filesize: int,
+    encoding: str,
+) -> Tuple[
+    List[UsmPage], Dict[int, UsmChannel], Dict[int, UsmChannel], Dict[int, UsmChannel]
+]:
+    """Helper function that reads all the chunks in a USM file and returns a tuple of
+    1. A list of USM pages about the contents of the USM file.
+    2. A dictionary of USM video channels.
+    3. A dictionary of USM audio channels.
+    4. A dictionary of USM alpha video channels."""
+    crids, video_ch, audio_ch, alpha_ch, _, _ = _process_chunks_full(
+        usmfile, filesize, encoding
+    )
     return crids, video_ch, audio_ch, alpha_ch
 
 
@@ -660,77 +976,30 @@ def _generate_header_metadata_chunks(
     audios: List[UsmAudio],
     keyframe_index_and_offsets: Dict[int, List[Tuple[int, int]]],
     encoding: str,
+    alphas: Optional[List[UsmVideo]] = None,
 ) -> Generator[Tuple[UsmChunk, int], None, None]:
+    alphas = alphas or []
     current_position = 0
-    # ========= YIELD HEADER PAGE CHUNKS ==========
 
-    for video in videos:
-        chunk = UsmChunk(
-            chunk_type=ChunkType.VIDEO,
-            payload_type=PayloadType.HEADER,
-            payload=[video.header_page],
-            padding=0x18,  # Based from real USMs
-            channel_number=video.channel_number,
-            encoding=encoding,
-        )
-        current_position += len(chunk)
-        yield chunk, current_position
-
-    for audio in audios:
-        chunk = UsmChunk(
-            chunk_type=ChunkType.AUDIO,
-            payload_type=PayloadType.HEADER,
-            payload=[audio.header_page],
-            padding=0x8,  # Based from real USMs
-            channel_number=audio.channel_number,
-            encoding=encoding,
-        )
-        current_position += len(chunk)
-        yield chunk, current_position
-
-    # ========== YIELD HEADER END CHUNKS ==========
-
-    header_end_payload = "#HEADER END     ===============".encode("UTF-8") + bytes(1)
-    for video in videos:
-        chunk = UsmChunk(
-            chunk_type=ChunkType.VIDEO,
-            payload_type=PayloadType.SECTION_END,
-            payload=header_end_payload,
-            padding=0,  # Based from real USMs
-            channel_number=video.channel_number,
-            encoding=encoding,
-        )
-        current_position += len(chunk)
-        yield chunk, current_position
-
-    for audio in audios:
-        chunk = UsmChunk(
-            chunk_type=ChunkType.AUDIO,
-            payload_type=PayloadType.SECTION_END,
-            payload=header_end_payload,
-            padding=0,  # Based from real USMs
-            channel_number=audio.channel_number,
-            encoding=encoding,
-        )
-        current_position += len(chunk)
-        yield chunk, current_position
-
-    # ========== PROCESS METADATA CHUNKS ==========
+    def pad_to_0x40(size: int) -> int:
+        rem = size % 0x40
+        return 0x40 - rem if rem != 0 else 0
 
     def metadata_pad(size: int) -> int:
-        # TODO: Find cases where this does not hold for metadata chunks
-        if size <= 0xF0:
-            return 0xF0 - size
-        else:
-            return math.ceil(size / 0x8) * 0x8 - size
+        return pad_to_0x40(size)
+
+    # ========== PROCESS METADATA CHUNKS FIRST (so header metadata_size is exact) ==========
 
     metadata_section_size = 0
     metadata_section_chunks_vid = []
+    metadata_section_chunks_alp = []
     metadata_section_chunks_aud = []
     metadata_section_chunks_sec_end = []
+    generated_seek_chunks = set()
 
     for video in videos:
-        if video.metadata_pages is None:
+        generated_seek = video.metadata_pages is None
+        if generated_seek:
             index_and_offsets = keyframe_index_and_offsets[video.channel_number]
             metadata_pages: List[UsmPage] = []
             for index, offset in index_and_offsets:
@@ -752,8 +1021,42 @@ def _generate_header_metadata_chunks(
             channel_number=video.channel_number,
             encoding=encoding,
         )
+        if generated_seek:
+            generated_seek_chunks.add(id(chunk))
+        video.header_page.update("metadata_size", ElementType.I32, len(chunk))
         metadata_section_size += len(chunk)
         metadata_section_chunks_vid.append(chunk)
+
+    for alpha in alphas:
+        alpha.crid_page.update("stmid", ElementType.I32, 0x40414C50)  # @ALP
+        alpha.header_page.update("alpha_type", ElementType.I32, 1)
+        generated_seek = alpha.metadata_pages is None
+        if generated_seek:
+            index_and_offsets = keyframe_index_and_offsets[("alpha", alpha.channel_number)]
+            metadata_pages = []
+            for index, offset in index_and_offsets:
+                page = UsmPage("VIDEO_SEEKINFO")
+                page.update("ofs_byte", ElementType.I64, offset)
+                page.update("ofs_frmid", ElementType.U32, index)
+                page.update("num_skip", ElementType.U16, 0)
+                page.update("resv", ElementType.U16, 0)
+                metadata_pages.append(page)
+        else:
+            metadata_pages = alpha.metadata_pages
+
+        chunk = UsmChunk(
+            chunk_type=ChunkType.ALPHA,
+            payload_type=PayloadType.METADATA,
+            payload=metadata_pages,
+            padding=metadata_pad,
+            channel_number=alpha.channel_number,
+            encoding=encoding,
+        )
+        if generated_seek:
+            generated_seek_chunks.add(id(chunk))
+        alpha.header_page.update("metadata_size", ElementType.I32, len(chunk))
+        metadata_section_size += len(chunk)
+        metadata_section_chunks_alp.append(chunk)
 
     for audio in audios:
         if audio.metadata_pages is None:
@@ -767,6 +1070,7 @@ def _generate_header_metadata_chunks(
             channel_number=audio.channel_number,
             encoding=encoding,
         )
+        audio.header_page.update("metadata_size", ElementType.I32, len(chunk))
         metadata_section_size += len(chunk)
         metadata_section_chunks_aud.append(chunk)
 
@@ -783,6 +1087,18 @@ def _generate_header_metadata_chunks(
         metadata_section_size += len(chunk)
         metadata_section_chunks_sec_end.append(chunk)
 
+    for alpha in alphas:
+        chunk = UsmChunk(
+            chunk_type=ChunkType.ALPHA,
+            payload_type=PayloadType.SECTION_END,
+            payload=metadata_end_payload,
+            padding=0,
+            channel_number=alpha.channel_number,
+            encoding=encoding,
+        )
+        metadata_section_size += len(chunk)
+        metadata_section_chunks_sec_end.append(chunk)
+
     for audio in audios:
         if audio.metadata_pages is None:
             continue
@@ -798,15 +1114,104 @@ def _generate_header_metadata_chunks(
         metadata_section_size += len(chunk)
         metadata_section_chunks_sec_end.append(chunk)
 
+    # ========= YIELD HEADER PAGE CHUNKS ==========
+
+    for video in videos:
+        chunk = UsmChunk(
+            chunk_type=ChunkType.VIDEO,
+            payload_type=PayloadType.HEADER,
+            payload=[video.header_page],
+            padding=pad_to_0x40,
+            channel_number=video.channel_number,
+            encoding=encoding,
+        )
+        current_position += len(chunk)
+        yield chunk, current_position
+
+    for alpha in alphas:
+        chunk = UsmChunk(
+            chunk_type=ChunkType.ALPHA,
+            payload_type=PayloadType.HEADER,
+            payload=[alpha.header_page],
+            padding=pad_to_0x40,
+            channel_number=alpha.channel_number,
+            encoding=encoding,
+        )
+        current_position += len(chunk)
+        yield chunk, current_position
+
+    for audio in audios:
+        chunk = UsmChunk(
+            chunk_type=ChunkType.AUDIO,
+            payload_type=PayloadType.HEADER,
+            payload=[audio.header_page],
+            padding=pad_to_0x40,
+            channel_number=audio.channel_number,
+            encoding=encoding,
+        )
+        current_position += len(chunk)
+        yield chunk, current_position
+
+    # ========== YIELD HEADER END CHUNKS ==========
+
+    header_end_payload = "#HEADER END     ===============".encode("UTF-8") + bytes(1)
+    for video in videos:
+        chunk = UsmChunk(
+            chunk_type=ChunkType.VIDEO,
+            payload_type=PayloadType.SECTION_END,
+            payload=header_end_payload,
+            padding=0,  # Based from real USMs
+            channel_number=video.channel_number,
+            encoding=encoding,
+        )
+        current_position += len(chunk)
+        yield chunk, current_position
+
+    for alpha in alphas:
+        chunk = UsmChunk(
+            chunk_type=ChunkType.ALPHA,
+            payload_type=PayloadType.SECTION_END,
+            payload=header_end_payload,
+            padding=0,
+            channel_number=alpha.channel_number,
+            encoding=encoding,
+        )
+        current_position += len(chunk)
+        yield chunk, current_position
+
+    for audio in audios:
+        chunk = UsmChunk(
+            chunk_type=ChunkType.AUDIO,
+            payload_type=PayloadType.SECTION_END,
+            payload=header_end_payload,
+            padding=0,  # Based from real USMs
+            channel_number=audio.channel_number,
+            encoding=encoding,
+        )
+        current_position += len(chunk)
+        yield chunk, current_position
+
     # ========= YIELD METADATA CHUNKS ==========
 
     for chunk in metadata_section_chunks_vid:
         payload = chunk.payload
         if isinstance(payload, bytes):
             raise ValueError("Video metadata is not list of pages.")
-        else:
+        elif id(chunk) in generated_seek_chunks:
             # Add 0x800(crid chunks and _padding) and the size of the entire
             # metadata section to offsets of stream file
+            for metadata in payload:
+                offset = metadata["ofs_byte"].val
+                offset += 0x800 + current_position + metadata_section_size
+                metadata.update("ofs_byte", ElementType.I64, offset)
+
+        yield chunk, current_position + metadata_section_size
+
+    for chunk in metadata_section_chunks_alp:
+        payload = chunk.payload
+        if isinstance(payload, bytes):
+            raise ValueError("Alpha metadata is not list of pages.")
+        elif id(chunk) in generated_seek_chunks:
             for metadata in payload:
                 offset = metadata["ofs_byte"].val
                 offset += 0x800 + current_position + metadata_section_size
@@ -827,6 +1232,7 @@ class MuxStats:
     total_size: int
     max_chunk: int
     keyframes: Dict[int, List[Tuple[int, int]]]
+    minbuf: int = 0
 
 
 def collect_mux_stats(
@@ -836,6 +1242,8 @@ def collect_mux_stats(
     mode: OpMode = OpMode.NONE,
     video_key: Optional[bytes] = None,
     audio_key: Optional[bytes] = None,
+    alphas: Optional[List[UsmVideo]] = None,
+    sbt_chunks: Optional[List[UsmChunk]] = None,
 ) -> MuxStats:
     """Collect statistics from the muxed stream without writing to disk.
 
@@ -846,21 +1254,59 @@ def collect_mux_stats(
     Returns:
         MuxStats containing total_size, max_chunk, and keyframes dictionary.
     """
+    alphas = alphas or []
+    sbt_queue: List[UsmChunk] = [
+        c for c in (sbt_chunks or []) if c.payload_type == PayloadType.STREAM
+    ]
+    sbt_end: List[UsmChunk] = [
+        c for c in (sbt_chunks or []) if c.payload_type == PayloadType.SECTION_END
+    ]
+    sbt_idx = 0
+
+    vid_fps = 30.0
+    if videos:
+        fn = videos[0].header_page.get("framerate_n")
+        fd = videos[0].header_page.get("framerate_d")
+        if fn is not None and fd is not None and fd.val:
+            vid_fps = fn.val / fd.val
+
     videos_iter: List[Generator[Tuple[List[UsmChunk], bool], None, None]] = [
         vid.chunks(mode=mode, key=video_key) for vid in videos
     ]
-    audios_iter: List[Generator[List[UsmChunk], None, None]] = [
-        aud.chunks(mode=mode, key=audio_key) for aud in audios
+    alphas_iter: List[Generator[Tuple[List[UsmChunk], bool], None, None]] = [
+        alp.chunks(mode=mode, key=video_key) for alp in alphas
     ]
+    audios_iter: List[Tuple[Generator[List[UsmChunk], None, None], bool]] = [
+        (aud.chunks(mode=OpMode.NONE, key=None), True)
+        if _is_hca_audio(aud)
+        else (aud.chunks(mode=mode, key=audio_key), False)
+        for aud in audios
+    ]
+    audio_lookahead: Dict[Any, Optional[List[UsmChunk]]] = {}
 
-    keyframe_index_and_offsets: Dict[int, List[Tuple[int, int]]] = defaultdict(
+    keyframe_index_and_offsets: Dict[Any, List[Tuple[int, int]]] = defaultdict(
         lambda: list()
     )
     max_packet_size = 1
     current_offset = 0
+    chunk_sizes_and_types: List[Tuple[int, ChunkType]] = []
 
     for index in range(max_frames):
+        cur_ms = (index / vid_fps) * 1000.0
+        while sbt_idx < len(sbt_queue):
+            sc = sbt_queue[sbt_idx]
+            sc_ms = (sc.frame_time / sc.frame_rate) * 1000.0 if sc.frame_rate else 0.0
+            if sc_ms <= cur_ms:
+                chunk_size = len(sc)
+                max_packet_size = max(chunk_size, max_packet_size)
+                current_offset += chunk_size
+                chunk_sizes_and_types.append((chunk_size, sc.chunk_type))
+                sbt_idx += 1
+            else:
+                break
+
         finished_video_iters = []
+        finished_alpha_iters = []
         finished_audio_iters = []
 
         # Process videos generators
@@ -876,34 +1322,126 @@ def collect_mux_stats(
                     chunk_size = len(chunk)
                     max_packet_size = max(chunk_size, max_packet_size)
                     current_offset += chunk_size
+                    chunk_sizes_and_types.append((chunk_size, chunk.chunk_type))
             except StopIteration:
                 finished_video_iters.append(i)
                 continue
 
-        # Process audios generators
-        for i, aud_gen in enumerate(audios_iter):
+        # Process alphas generators
+        for i, alp_gen in enumerate(alphas_iter):
             try:
-                chunks = next(aud_gen)
+                chunks, is_keyframe = next(alp_gen)
+                if is_keyframe:
+                    keyframe_index_and_offsets[("alpha", chunks[0].channel_number)].append(
+                        (index, current_offset)
+                    )
+
                 for chunk in chunks:
                     chunk_size = len(chunk)
                     max_packet_size = max(chunk_size, max_packet_size)
                     current_offset += chunk_size
+                    chunk_sizes_and_types.append((chunk_size, chunk.chunk_type))
             except StopIteration:
-                finished_audio_iters.append(i)
+                finished_alpha_iters.append(i)
                 continue
+
+        # Process audios generators up to the next video frame timestamp
+        next_vid_ms = ((index + 1) / vid_fps) * 1000.0
+        for i, (aud_gen, is_hca) in enumerate(audios_iter):
+            if is_hca:
+                while True:
+                    if aud_gen in audio_lookahead and audio_lookahead[aud_gen] is not None:
+                        chunks = audio_lookahead[aud_gen]
+                        aud_ms = (chunks[0].frame_time / chunks[0].frame_rate) * 1000.0 if chunks[0].frame_rate else 0.0
+                        if aud_ms >= next_vid_ms:
+                            break
+                        audio_lookahead[aud_gen] = None
+                    else:
+                        try:
+                            chunks = next(aud_gen)
+                        except StopIteration:
+                            finished_audio_iters.append(i)
+                            break
+                        aud_ms = (chunks[0].frame_time / chunks[0].frame_rate) * 1000.0 if chunks[0].frame_rate else 0.0
+                        if aud_ms >= next_vid_ms:
+                            audio_lookahead[aud_gen] = chunks
+                            break
+                    for chunk in chunks:
+                        chunk_size = len(chunk)
+                        max_packet_size = max(chunk_size, max_packet_size)
+                        current_offset += chunk_size
+                        chunk_sizes_and_types.append((chunk_size, chunk.chunk_type))
+            else:
+                try:
+                    chunks = next(aud_gen)
+                    for chunk in chunks:
+                        chunk_size = len(chunk)
+                        max_packet_size = max(chunk_size, max_packet_size)
+                        current_offset += chunk_size
+                        chunk_sizes_and_types.append((chunk_size, chunk.chunk_type))
+                except StopIteration:
+                    finished_audio_iters.append(i)
+                    continue
 
         # Remove finished generators
         videos_iter = [
             vid for i, vid in enumerate(videos_iter) if i not in finished_video_iters
         ]
+        alphas_iter = [
+            alp for i, alp in enumerate(alphas_iter) if i not in finished_alpha_iters
+        ]
         audios_iter = [
             aud for i, aud in enumerate(audios_iter) if i not in finished_audio_iters
         ]
+
+    # Flush any remaining buffered/trailing audio chunks (e.g. HCA tail + SECTION_END)
+    for aud_gen, _ in audios_iter:
+        pending = audio_lookahead.get(aud_gen)
+        if pending is not None:
+            for chunk in pending:
+                chunk_size = len(chunk)
+                max_packet_size = max(chunk_size, max_packet_size)
+                current_offset += chunk_size
+                chunk_sizes_and_types.append((chunk_size, chunk.chunk_type))
+            audio_lookahead[aud_gen] = None
+        for chunks in aud_gen:
+            for chunk in chunks:
+                chunk_size = len(chunk)
+                max_packet_size = max(chunk_size, max_packet_size)
+                current_offset += chunk_size
+                chunk_sizes_and_types.append((chunk_size, chunk.chunk_type))
+
+    while sbt_idx < len(sbt_queue):
+        sc = sbt_queue[sbt_idx]
+        chunk_size = len(sc)
+        max_packet_size = max(chunk_size, max_packet_size)
+        current_offset += chunk_size
+        chunk_sizes_and_types.append((chunk_size, sc.chunk_type))
+        sbt_idx += 1
+    for end_chunk in sbt_end:
+        chunk_size = len(end_chunk)
+        max_packet_size = max(chunk_size, max_packet_size)
+        current_offset += chunk_size
+        chunk_sizes_and_types.append((chunk_size, end_chunk.chunk_type))
+
+    # USM-level minbuf is the max total byte span across 3 consecutive @SFV chunks
+    # (inclusive of all interleaved chunks in between).
+    sfv_indices = [
+        i for i, (_, ctype) in enumerate(chunk_sizes_and_types) if ctype == ChunkType.VIDEO
+    ]
+    if len(sfv_indices) >= 3:
+        minbuf = max(
+            sum(size for size, _ in chunk_sizes_and_types[sfv_indices[i] : sfv_indices[i + 2] + 1])
+            for i in range(len(sfv_indices) - 2)
+        )
+    else:
+        minbuf = sum(size for size, _ in chunk_sizes_and_types)
 
     return MuxStats(
         total_size=current_offset,
         max_chunk=max_packet_size,
         keyframes=keyframe_index_and_offsets,
+        minbuf=minbuf,
     )
 
 
@@ -914,6 +1452,8 @@ def iter_mux_stream(
     mode: OpMode = OpMode.NONE,
     video_key: Optional[bytes] = None,
     audio_key: Optional[bytes] = None,
+    alphas: Optional[List[UsmVideo]] = None,
+    sbt_chunks: Optional[List[UsmChunk]] = None,
 ) -> Generator[UsmChunk, None, None]:
     """Stream chunks directly without buffering to disk.
 
@@ -925,15 +1465,50 @@ def iter_mux_stream(
     Yields:
         UsmChunk objects in the order they should appear in the muxed stream.
     """
+    alphas = alphas or []
+    sbt_queue: List[UsmChunk] = [
+        c for c in (sbt_chunks or []) if c.payload_type == PayloadType.STREAM
+    ]
+    sbt_end: List[UsmChunk] = [
+        c for c in (sbt_chunks or []) if c.payload_type == PayloadType.SECTION_END
+    ]
+    sbt_idx = 0
+
+    vid_fps = 30.0
+    if videos:
+        fn = videos[0].header_page.get("framerate_n")
+        fd = videos[0].header_page.get("framerate_d")
+        if fn is not None and fd is not None and fd.val:
+            vid_fps = fn.val / fd.val
+
     videos_iter: List[Generator[Tuple[List[UsmChunk], bool], None, None]] = [
         vid.chunks(mode=mode, key=video_key) for vid in videos
     ]
-    audios_iter: List[Generator[List[UsmChunk], None, None]] = [
-        aud.chunks(mode=mode, key=audio_key) for aud in audios
+    alphas_iter: List[Generator[Tuple[List[UsmChunk], bool], None, None]] = [
+        alp.chunks(mode=mode, key=video_key) for alp in alphas
     ]
+    audios_iter: List[Tuple[Generator[List[UsmChunk], None, None], bool]] = [
+        (aud.chunks(mode=OpMode.NONE, key=None), True)
+        if _is_hca_audio(aud)
+        else (aud.chunks(mode=mode, key=audio_key), False)
+        for aud in audios
+    ]
+    audio_lookahead: Dict[Any, Optional[List[UsmChunk]]] = {}
 
     for index in range(max_frames):
+        # Emit any @SBT subtitle chunks whose start_time has arrived
+        cur_ms = (index / vid_fps) * 1000.0
+        while sbt_idx < len(sbt_queue):
+            sc = sbt_queue[sbt_idx]
+            sc_ms = (sc.frame_time / sc.frame_rate) * 1000.0 if sc.frame_rate else 0.0
+            if sc_ms <= cur_ms:
+                yield sc
+                sbt_idx += 1
+            else:
+                break
+
         finished_video_iters = []
+        finished_alpha_iters = []
         finished_audio_iters = []
 
         # Process videos generators
@@ -947,21 +1522,73 @@ def iter_mux_stream(
                 finished_video_iters.append(i)
                 continue
 
-        # Process audios generators
-        for i, aud_gen in enumerate(audios_iter):
+        # Process alphas generators
+        for i, alp_gen in enumerate(alphas_iter):
             try:
-                chunks = next(aud_gen)
-                # Yield all chunks for this audio frame
+                chunks, is_keyframe = next(alp_gen)
                 for chunk in chunks:
                     yield chunk
             except StopIteration:
-                finished_audio_iters.append(i)
+                finished_alpha_iters.append(i)
                 continue
+
+        # Process audios generators (mirror timestamp-based HCA interleaving)
+        next_vid_ms = ((index + 1) / vid_fps) * 1000.0
+        for i, (aud_gen, is_hca) in enumerate(audios_iter):
+            if is_hca:
+                while True:
+                    if aud_gen in audio_lookahead and audio_lookahead[aud_gen] is not None:
+                        chunks = audio_lookahead[aud_gen]
+                        aud_ms = (chunks[0].frame_time / chunks[0].frame_rate) * 1000.0 if chunks[0].frame_rate else 0.0
+                        if aud_ms >= next_vid_ms:
+                            break
+                        audio_lookahead[aud_gen] = None
+                    else:
+                        try:
+                            chunks = next(aud_gen)
+                        except StopIteration:
+                            finished_audio_iters.append(i)
+                            break
+                        aud_ms = (chunks[0].frame_time / chunks[0].frame_rate) * 1000.0 if chunks[0].frame_rate else 0.0
+                        if aud_ms >= next_vid_ms:
+                            audio_lookahead[aud_gen] = chunks
+                            break
+                    for chunk in chunks:
+                        yield chunk
+            else:
+                try:
+                    chunks = next(aud_gen)
+                    for chunk in chunks:
+                        yield chunk
+                except StopIteration:
+                    finished_audio_iters.append(i)
+                    continue
 
         # Remove finished generators
         videos_iter = [
             vid for i, vid in enumerate(videos_iter) if i not in finished_video_iters
         ]
+        alphas_iter = [
+            alp for i, alp in enumerate(alphas_iter) if i not in finished_alpha_iters
+        ]
         audios_iter = [
             aud for i, aud in enumerate(audios_iter) if i not in finished_audio_iters
         ]
+
+    # Flush any remaining buffered/trailing audio chunks (e.g. HCA tail + SECTION_END)
+    for aud_gen, _ in audios_iter:
+        pending = audio_lookahead.get(aud_gen)
+        if pending is not None:
+            for chunk in pending:
+                yield chunk
+            audio_lookahead[aud_gen] = None
+        for chunks in aud_gen:
+            for chunk in chunks:
+                yield chunk
+
+    # Flush any remaining @SBT chunks and @SBT CONTENTS END
+    while sbt_idx < len(sbt_queue):
+        yield sbt_queue[sbt_idx]
+        sbt_idx += 1
+    for end_chunk in sbt_end:
+        yield end_chunk

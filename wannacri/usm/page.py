@@ -176,7 +176,11 @@ def get_pages(info: bytearray, encoding: str = "UTF-8") -> List[UsmPage]:
                 current_array = unique_array
 
             if element_type == ElementType.I8:
-                page.update(element_name, ElementType.I8, current_array[0])
+                page.update(
+                    element_name,
+                    ElementType.I8,
+                    int.from_bytes(current_array[0:1], "big", signed=True),
+                )
                 element_size = 1
             elif element_type == ElementType.U8:
                 page.update(element_name, ElementType.U8, current_array[0])
@@ -228,7 +232,7 @@ def get_pages(info: bytearray, encoding: str = "UTF-8") -> List[UsmPage]:
                     element_name,
                     ElementType.F32,
                     # < means little-endian
-                    struct.unpack("<f", current_array[0:4]),
+                    struct.unpack("<f", current_array[0:4])[0],
                 )
                 element_size = 4
             elif element_type == ElementType.STRING:
@@ -302,7 +306,9 @@ def pack_pages(
 
         values = set()
         for page in pages:
-            values.add(page[key])
+            elem = page[key]
+            val = bytes(elem.val) if isinstance(elem.val, bytearray) else elem.val
+            values.add((val, elem.type))
 
         elements.update({key: (element_name_offset, values)})
 
