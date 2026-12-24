@@ -82,7 +82,7 @@ class Vp9(UsmVideo):
             sizes.append(frame_size)
 
         max_padding_size = 0x20 - (max_size % 0x20) if max_size % 0x20 != 0 else 0
-        max_packed_size = 0x18 + max_size + max_padding_size
+        max_packed_size = 0x20 + max_size + max_padding_size
 
         self._crid_page = create_video_crid_page(
             filename=filename,
@@ -141,6 +141,7 @@ class H264(UsmVideo):
         channel_number: int = 0,
         format_version: int = 0,
         ffprobe_path: Optional[str] = None,
+        framerate: Optional[float] = None,
     ):
         if ffprobe_path is None:
             info = ffmpeg.probe(filepath, show_entries="packet=dts,pts_time,pos,flags")
@@ -162,9 +163,10 @@ class H264(UsmVideo):
         filename = os.path.basename(filepath)
 
         video_stream = info.get("streams")[0]
-        framerate = int(video_stream.get("r_frame_rate").split("/")[0]) / int(
-            video_stream.get("r_frame_rate").split("/")[1]
-        )
+        if framerate is None:
+            framerate = int(video_stream.get("r_frame_rate").split("/")[0]) / int(
+                video_stream.get("r_frame_rate").split("/")[1]
+            )
 
         frames = info.get("packets")
         # Store frame indices instead of DTS timestamps for keyframe tracking
@@ -184,7 +186,7 @@ class H264(UsmVideo):
             sizes.append(frame_size)
 
         max_padding_size = 0x20 - (max_size % 0x20) if max_size % 0x20 != 0 else 0
-        max_packed_size = 0x18 + max_size + max_padding_size
+        max_packed_size = 0x20 + max_size + max_padding_size
 
         self._crid_page = create_video_crid_page(
             filename=filename,
@@ -228,6 +230,102 @@ class H264(UsmVideo):
                         yield video.read(size), is_keyframe
                 finally:
                     video.close()
+
+            return stream_factory
+
+        self._stream_factory = make_stream_factory(filepath, sizes, keyframe_indices)
+        self._length = len(frames)
+        self._channel_number = channel_number
+        self._metadata_pages = None
+
+
+class Prime(UsmVideo):
+    """Sofdec.Prime (MPEG-1) video container for creating USM video tracks."""
+
+    def __init__(
+        self,
+        filepath: str,
+        channel_number: int = 0,
+        format_version: int = 0,
+        ffprobe_path: Optional[str] = None,
+        framerate: Optional[float] = None,
+        mpeg_dcprec: int = 11,
+    ):
+        if ffprobe_path is None:
+            info = ffmpeg.probe(filepath, show_entries="packet=dts,pts_time,pos,flags")
+        else:
+            info = ffmpeg.probe(
+                filepath,
+                cmd=ffprobe_path,
+                show_entries="packet=dts,pts_time,pos,flags",
+            )
+
+        if len(info.get("streams")) == 0:
+            raise ValueError("File has no video streams.")
+        video_stream = info.get("streams")[0]
+        if video_stream.get("codec_name") != "mpeg1video":
+            raise ValueError("File is not a valid MPEG-1 (Prime) video stream.")
+
+        filesize = os.path.getsize(filepath)
+        filename = os.path.basename(filepath)
+
+        if framerate is None:
+            num, den = video_stream.get("r_frame_rate").split("/")
+            framerate = int(num) / int(den)
+
+        frames = info.get("packets")
+        keyframe_indices = [i for i, frame in enumerate(frames) if "K" in frame.get("flags", "")]
+        max_size = 0
+        sizes = []
+        for i, frame in enumerate(frames):
+            frame_offset = int(frame.get("pos"))
+            if i == len(frames) - 1:
+                frame_size = filesize - frame_offset
+            elif i == 0:
+                frame_size = int(frames[i + 1].get("pos"))
+            else:
+                frame_size = int(frames[i + 1].get("pos")) - frame_offset
+
+            max_size = max(max_size, frame_size)
+            sizes.append(frame_size)
+
+        max_padding_size = 0x20 - (max_size % 0x20) if max_size % 0x20 != 0 else 0
+        max_packed_size = 0x20 + max_size + max_padding_size
+        duration_seconds = len(frames) / framerate if framerate > 0 else 0
+        bitrate = int(filesize * 8 / duration_seconds) if duration_seconds > 0 else 0
+
+        self._crid_page = create_video_crid_page(
+            filename=filename,
+            filesize=filesize,
+            max_size=max_size,
+            format_version=format_version,
+            channel_number=channel_number,
+            bitrate=bitrate,
+        )
+
+        self._header_page = create_video_header_page(
+            num_frames=len(frames),
+            num_keyframes=len(keyframe_indices),
+            framerate=framerate,
+            max_packed_size=max_packed_size,
+            mpeg_codec=1,  # Value for Prime (MPEG-1) USMs
+            mpeg_dcprec=mpeg_dcprec,
+            ffprobe_video_stream=video_stream,
+        )
+
+        self._filepath = filepath
+        self._packet_sizes = sizes
+        self._keyframe_indices = keyframe_indices
+
+        def make_stream_factory(
+            path: str, packet_sizes: List[int], keyframe_indices: List[int]
+        ) -> Callable[[], Generator[Tuple[bytes, bool], None, None]]:
+            keyframe_set = set(keyframe_indices)
+
+            def stream_factory() -> Generator[Tuple[bytes, bool], None, None]:
+                with open(path, "rb") as video:
+                    for index, size in enumerate(packet_sizes):
+                        yield video.read(size), index in keyframe_set
 
             return stream_factory
 

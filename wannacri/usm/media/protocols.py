@@ -82,8 +82,7 @@ class UsmMedia(Protocol):
     @filename.setter
     def filename(self, new_filename: str):
         new_filename = slugify(new_filename, allow_unicode=True)
-        self.crid_page["filename"].type = ElementType.STRING
-        self.crid_page["filename"].val = new_filename
+        self.crid_page.update("filename", ElementType.STRING, new_filename)
 
     def __len__(self) -> int:
         """The number of packets a Usm videos or audios has."""
@@ -180,9 +179,9 @@ class UsmVideo(UsmMedia, Protocol):
         else:
             framerate = 30
 
+        chunk_type = ChunkType.ALPHA if getattr(self, "is_alpha", False) else ChunkType.VIDEO
         for i, (payload, is_keyframe) in enumerate(self.stream(mode, key)):
-            # TODO: Find real frame_time formula
-            frame_time = int(i * 99.9)
+            frame_time = i * 100
 
             padding_size = (
                 0x20 - (len(payload) % 0x20) if len(payload) % 0x20 != 0 else 0
@@ -192,7 +191,7 @@ class UsmVideo(UsmMedia, Protocol):
                 yield (
                     [
                         UsmChunk(
-                            ChunkType.VIDEO,
+                            chunk_type,
                             PayloadType.STREAM,
                             payload=payload,
                             frame_rate=int(framerate * 100),
@@ -207,7 +206,7 @@ class UsmVideo(UsmMedia, Protocol):
                 yield (
                     [
                         UsmChunk(
-                            ChunkType.VIDEO,
+                            chunk_type,
                             PayloadType.STREAM,
                             payload=payload,
                             frame_rate=int(framerate * 100),
@@ -216,11 +215,11 @@ class UsmVideo(UsmMedia, Protocol):
                             channel_number=self.channel_number,
                         ),
                         UsmChunk(
-                            ChunkType.VIDEO,
+                            chunk_type,
                             PayloadType.SECTION_END,
                             payload=bytes("#CONTENTS END   ===============", "UTF-8")
                             + bytes(1),
-                            frame_rate=int(framerate * 100),
+                            frame_rate=30,
                             channel_number=self.channel_number,
                         ),
                     ],
@@ -261,7 +260,7 @@ class UsmAudio(UsmMedia, Protocol):
                 operation.
         """
         if mode is not OpMode.NONE and key is None:
-            raise RuntimeError("No keys given for encrypt or decrypt mode.")
+            raise ValueError("No keys given for encrypt or decrypt mode.")
 
         # Call factory to get a fresh generator each time
         for packet in self._stream_factory():
@@ -299,12 +298,22 @@ class UsmAudio(UsmMedia, Protocol):
             ValueError: When key is not supplied when mode is set
                 to encrypt or decrypt.
         """
-        if mode in ["encrypt", "decrypt"] and key is None:
+        if mode in (OpMode.ENCRYPT, OpMode.DECRYPT) and key is None:
             raise ValueError("No key given for encrypt or decrypt mode")
 
+        codec_el = self.header_page.get("audio_codec")
+        sr_el = self.header_page.get("sampling_rate")
+        is_hca = codec_el is not None and codec_el.val == 4
+        sample_rate = int(sr_el.val) if sr_el is not None and sr_el.val else 48000
+        chunk_frate = 2997 if is_hca else 3000
+
         for i, payload in enumerate(self.stream(mode, key)):
-            # TODO: Find real frame_time formula
-            frame_time = int(i * 99.9)
+            if i == 0:
+                frame_time = 0
+            elif is_hca:
+                frame_time = int((i - 1) * 1024 * chunk_frate / sample_rate)
+            else:
+                frame_time = (i - 1) * 100
 
             padding_size = (
                 0x20 - (len(payload) % 0x20) if len(payload) % 0x20 != 0 else 0
@@ -317,7 +326,7 @@ class UsmAudio(UsmMedia, Protocol):
                         ChunkType.AUDIO,
                         PayloadType.STREAM,
                         payload=payload,
-                        frame_rate=3000,
+                        frame_rate=chunk_frate,
                         frame_time=frame_time,
                         channel_number=self.channel_number,
                         padding=padding_size,
@@ -329,7 +338,7 @@ class UsmAudio(UsmMedia, Protocol):
                         ChunkType.AUDIO,
                         PayloadType.STREAM,
                         payload=payload,
-                        frame_rate=3000,
+                        frame_rate=chunk_frate,
                         frame_time=frame_time,
                         channel_number=self.channel_number,
                         padding=padding_size,
@@ -339,7 +348,7 @@ class UsmAudio(UsmMedia, Protocol):
                         PayloadType.SECTION_END,
                         payload=bytes("#CONTENTS END   ===============", "UTF-8")
                         + bytes(1),
-                        frame_rate=3000,
+                        frame_rate=30,
                         channel_number=self.channel_number,
                     ),
                 ]

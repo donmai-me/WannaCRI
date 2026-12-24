@@ -9,7 +9,7 @@ from .tools import (
     is_usm,
 )
 from .page import UsmPage, get_pages, pack_pages
-from .usm import Usm
+from .usm import Usm, UsmSubtitle, UsmCuePoint
 from .chunk import UsmChunk
 from .media import (
     UsmMedia,
@@ -19,6 +19,8 @@ from .media import (
     GenericAudio,
     Vp9,
     H264,
+    Prime,
+    ADX,
     HCA,
 )
 from .types import OpMode, ElementOccurrence, ElementType, PayloadType, ChunkType

@@ -15,7 +15,7 @@ from tqdm import tqdm
 
 import wannacri
 from .codec import Sofdec2Codec
-from .usm import is_usm, Usm, Vp9, H264, HCA, OpMode, generate_keys
+from .usm import is_usm, Usm, Vp9, H264, Prime, ADX, HCA, OpMode, generate_keys
 
 
 def create_usm():
@@ -68,18 +68,22 @@ def create_usm():
 
     ffprobe_path = find_ffprobe(args.ffprobe)
 
-    # TODO: Add support for more video codecs and audio codecs
     codec = Sofdec2Codec.from_file(args.input)
     if codec is Sofdec2Codec.VP9:
         video = Vp9(args.input, ffprobe_path=ffprobe_path)
     elif codec is Sofdec2Codec.H264:
         video = H264(args.input, ffprobe_path=ffprobe_path)
+    elif codec is Sofdec2Codec.PRIME:
+        video = Prime(args.input, ffprobe_path=ffprobe_path)
     else:
-        raise NotImplementedError("Non-Vp9/H.264 files are not yet implemented.")
+        raise NotImplementedError("Unsupported video codec.")
 
     audios = None
     if args.input_audio:
-        audios = [HCA(args.input_audio)]
+        if pathlib.Path(args.input_audio).suffix.lower() == ".adx":
+            audios = [ADX(args.input_audio)]
+        else:
+            audios = [HCA(args.input_audio)]
 
     # Resolve output directory
     if args.output is None:
@@ -462,13 +466,25 @@ def encrypt_one(
     filepath: str, outdir: pathlib.Path, enc_key: int, encoding: str
 ) -> None:
     filename = pathlib.PurePath(filepath).name
-    usm = Usm.open(filepath)
+    usm = Usm.open(filepath, encoding=encoding)
     usm.video_key, usm.audio_key = generate_keys(enc_key)
     # Ensure output directory exists before writing
     outdir.mkdir(parents=True, exist_ok=True)
-    with open(outdir.joinpath(filename), "wb") as out:
-        for packet in usm.stream(OpMode.ENCRYPT, encoding=encoding):
-            out.write(packet)
+    dest_path = outdir.joinpath(filename)
+    # Write to a temporary file first so encrypting in-place never truncates the source
+    fd, tmp_name = tempfile.mkstemp(dir=outdir, prefix=".wannacri_enc_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as out:
+            for packet in usm.stream(OpMode.ENCRYPT, encoding=encoding):
+                out.write(packet)
+        usm.close()
+        os.replace(tmp_name, dest_path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.remove(tmp_name)
+        raise
+    finally:
+        usm.close()
 
 
 OP_DICT = {"extractusm": extract_usm, "createusm": create_usm, "probeusm": probe_usm, "encryptusm": encrypt_usm}
